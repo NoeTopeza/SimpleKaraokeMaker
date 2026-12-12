@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 import numpy as np
 import stable_whisper
 import torch
@@ -262,6 +263,12 @@ def karaoke_text(seg, line_start: float, countdown: bool) -> str:
     return "".join(parts).rstrip()
 
 
+def collapsed_segments(segments, min_mean_word=0.06):
+    """Indexes of segments whose words got squeezed into (almost) no time, i.e. failed alignments."""
+    return [i for i, s in enumerate(segments)
+            if s.words and np.mean([w.end - w.start for w in s.words]) < min_mean_word]
+
+
 def style_name(group) -> str:
     return "Karaoke_" + "_".join(re.sub(r"\W", "", s) or "x" for s in group)
 
@@ -366,9 +373,9 @@ def main():
     parser.add_argument("--sep-model", default="viperx",
                         help="Karaoke lead/backing model: viperx, becruily, anvuew, gabox, a model filename "
                              "supported by audio-separator, or 'none' to skip lead/backing separation")
-    parser.add_argument("--align-on", choices=["lead", "vocals"], default="lead",
-                        help="Align lyrics on the lead vocal only, or on all vocals (use when lines are sung "
-                             "only by backing singers)")
+    parser.add_argument("--align-on", choices=["auto", "lead", "vocals"], default="auto",
+                        help="Align lyrics on the lead vocal, on all vocals, or auto (lead first, then retry "
+                             "badly aligned lines on all vocals)")
     parser.add_argument("--backing", action="store_true",
                         help="Mix the extracted backing vocals over a supplied instrumental "
                              "(only if that instrumental has no backing vocals)")
@@ -428,7 +435,7 @@ def main():
             lead_audio, backing_audio = separate_lead_backing(vocals_audio, temp_dir / "karaoke", sep_model, device)
         if args.backing and not backing_audio:
             print("[WARN] --backing needs a karaoke model (--sep-model); ignoring it")
-        align_audio = lead_audio if args.align_on == "lead" else vocals_audio
+        align_audio = vocals_audio if args.align_on == "vocals" else lead_audio
 
         offset = 0.0
         use_backing = False
@@ -464,6 +471,24 @@ def main():
             print("[INFO] Singers: " + ", ".join(f"{s} (#{'%02X%02X%02X' % c})" for s, c in singer_colors.items()))
         model = stable_whisper.load_model(args.model, device=device)
         result = model.align(str(align_audio), lyrics_text, language=args.lang, original_split=True)
+        if args.align_on == "auto" and align_audio != vocals_audio:
+            # Karaoke models sometimes file a stacked chorus under "backing", leaving the lead stem empty there
+            bad = collapsed_segments(result.segments)
+            if bad:
+                print(f"[INFO] {len(bad)}/{len(result.segments)} lines aligned poorly on the lead vocal; "
+                      "retrying those on all vocals...")
+                alt = model.align(str(vocals_audio), lyrics_text, language=args.lang, original_split=True)
+                if len(alt.segments) == len(result.segments):
+                    alt_bad = set(collapsed_segments(alt.segments))
+                    merged = [alt.segments[i] if i in bad and i not in alt_bad else s
+                              for i, s in enumerate(result.segments)]
+                    result = SimpleNamespace(segments=merged)
+                    bad = collapsed_segments(merged)
+        else:
+            bad = collapsed_segments(result.segments)
+        for i in bad:
+            words = " ".join(w.word.strip() for w in result.segments[i].words)
+            print(f"[WARN] Line could not be aligned reliably (check LYRICS.txt or the audio): {words}")
 
         # 4. Generate .ass file
         ass_file = folder / f"{video.stem}_karaoke.ass"

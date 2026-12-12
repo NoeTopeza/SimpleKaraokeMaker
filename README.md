@@ -100,7 +100,7 @@ python make_karaoke.py ./my_song --lang fr --model medium
 | `--keep-silence` | off | Do not trim silence before and after the song |
 | `--keep-temp` | off | Keep the temporary `_temp_karaoke` folder |
 | `--sep-model` | `viperx` | Lead/backing karaoke model: `viperx`, `becruily`, `anvuew`, `gabox`, any filename supported by audio-separator, or `none` to skip |
-| `--align-on` | `lead` | Align on the `lead` vocal or on all `vocals` (use when some lines are sung only by backing singers) |
+| `--align-on` | `auto` | `auto`: align on the lead vocal, then retry badly aligned lines (typically stacked choruses and backing lines) on all vocals. Or force `lead` or `vocals` |
 | `--backing` | off | Mix the extracted backing vocals over a supplied instrumental |
 | `--backing-gain` | `-6` | Level in dB of the backing vocals mixed in |
 | `--singer-colors` | palette | Override singer colours, e.g. `A=FFA500,B=00BFFF` (RRGGBB) |
@@ -170,5 +170,7 @@ Constants at the top of `make_karaoke.py`:
 ## Troubleshooting
 
 - **Words flash by or lag in one section:** the alignment struggled there. Try a larger model (`--model medium`) and check that `LYRICS.txt` matches what is actually sung (repeated verses must be written out in full).
+- **`Line could not be aligned reliably` warning:** that lyrics line stayed squeezed after the automatic retry. Check that the line is really sung in the song and spelled as sung, or try a larger `--model`.
+- **Messages about `cublasLt64_13.dll` / onnxruntime CUDA 13:** harmless. The karaoke models run through PyTorch, which does use your GPU.
 - **Warning about instrumental sync:** the instrumental could not be matched to the video (different mix or edit). Set the shift manually with `--offset`.
 - **`--device cuda` fails:** PyTorch cannot see the GPU; reinstall the CUDA build as described above.
