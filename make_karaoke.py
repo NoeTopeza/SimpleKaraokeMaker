@@ -1,4 +1,6 @@
 import argparse
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -19,13 +21,104 @@ MAX_LINE_CHARS = 48    # longer lines get squeezed horizontally so they never wr
 DOT = "\u2022"
 TRIM_MARGIN = 0.3      # seconds of silence kept before and after the song when trimming
 
+MODEL_DIR = Path(__file__).resolve().parent / "models"
+# Karaoke (lead vs backing vocals) models available through audio-separator
+SEP_MODELS = {
+    "viperx": "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt",
+    "becruily": "bs_roformer_karaoke_frazer_becruily.ckpt",
+    "anvuew": "bs_roformer_karaoke_anvuew.ckpt",
+    "gabox": "mel_band_roformer_karaoke_gabox_v2.ckpt",
+}
 
-def run_cmd(cmd, cwd=None):
+# Default sung colours per singer as RRGGBB (unsung text stays white)
+SINGER_PALETTE = ["FFA500", "00BFFF", "FF4FD8", "7CFC00", "FFE000", "FF5050"]
+DEFAULT_SINGER = "A"
+
+
+def run_cmd(cmd, cwd=None, env=None):
     """Run a shell command and raise an error if it fails."""
     print(f"\n[CMD] {' '.join(map(str, cmd))}")
-    result = subprocess.run(cmd, cwd=cwd)
+    result = subprocess.run(cmd, cwd=cwd, env=env)
     if result.returncode != 0:
         raise RuntimeError(f"Command failed with exit code {result.returncode}")
+
+
+def separate_lead_backing(vocals: Path, out_dir: Path, model: str, device: str):
+    """Split a vocals stem into (lead, backing) with a karaoke model run by audio-separator.
+
+    The model returns the lead vocal as "Vocals" and everything else in its input
+    (here: the backing vocals) as "Instrumental".
+    """
+    out_dir.mkdir(exist_ok=True)
+    MODEL_DIR.mkdir(exist_ok=True)
+    env = dict(os.environ)
+    if device == "cpu":
+        env["CUDA_VISIBLE_DEVICES"] = "-1"
+    run_cmd([
+        sys.executable, "-c", "from audio_separator.utils.cli import main; main()",
+        str(vocals), "-m", model, "--model_file_dir", str(MODEL_DIR),
+        "--output_dir", str(out_dir), "--output_format", "WAV",
+    ], env=env)
+    lead = next(iter(sorted(out_dir.glob("*(Vocals)*.wav"))), None)
+    backing = next(iter(sorted(out_dir.glob("*(Instrumental)*.wav"))), None)
+    if not lead or not backing:
+        found = ", ".join(p.name for p in out_dir.iterdir())
+        raise RuntimeError(f"Model {model} did not produce Vocals/Instrumental stems (found: {found})")
+    return lead, backing
+
+
+def mix_audio(first: Path, second: Path, output: Path, second_gain_db: float = 0.0):
+    """Sum two audio files (no normalisation, with a limiter against clipping)."""
+    run_cmd([
+        "ffmpeg", "-y", "-i", str(first), "-i", str(second),
+        "-filter_complex",
+        f"[1:a]volume={second_gain_db}dB[b];[0:a][b]amix=inputs=2:normalize=0:duration=longest,alimiter=limit=0.97",
+        str(output),
+    ])
+
+
+TAG_RE = re.compile(r"^\s*\[\s*([^\]\[+]+?(?:\s*\+\s*[^\]\[+]+?)*)\s*\]\s*(.*)$")
+
+
+def parse_lyrics(text: str):
+    """Split LYRICS.txt into plain lyrics and one singer tuple per non-empty line.
+
+    A line may start with a tag such as [A], [B] or [A+B]. Untagged lines keep the previous
+    line's singers (default A).
+    """
+    clean, singers = [], []
+    current = (DEFAULT_SINGER,)
+    for raw in text.splitlines():
+        m = TAG_RE.match(raw)
+        if m:
+            current = tuple(sorted({s.strip() for s in m.group(1).split("+") if s.strip()}))
+            raw = m.group(2)
+        if raw.strip():
+            singers.append(current)
+        clean.append(raw)
+    return "\n".join(clean).strip(), singers
+
+
+def parse_color(value: str):
+    value = value.strip().lstrip("#")
+    if len(value) != 6:
+        raise ValueError(f"Invalid colour '{value}', expected RRGGBB")
+    return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def build_singer_colors(singer_sets, overrides: str):
+    """Return {singer: (r, g, b)} using the palette in alphabetical order, then user overrides."""
+    names = sorted({s for group in singer_sets for s in group})
+    colors = {n: parse_color(SINGER_PALETTE[i % len(SINGER_PALETTE)]) for i, n in enumerate(names)}
+    for item in filter(None, (overrides or "").split(",")):
+        name, _, value = item.partition("=")
+        colors[name.strip()] = parse_color(value)
+    return colors
+
+
+def ass_color(rgb) -> str:
+    r, g, b = rgb
+    return f"&H00{b:02X}{g:02X}{r:02X}"
 
 
 def find_inputs(folder: Path):
@@ -44,7 +137,8 @@ def find_inputs(folder: Path):
             video = f
         elif name_lower == "lyrics.txt":
             lyrics = f
-        elif ext in AUDIO_EXTS and ("instrumental" in name_lower or "no_vocals" in name_lower):
+        elif (ext in AUDIO_EXTS and "instrumental_generated" not in name_lower
+              and ("instrumental" in name_lower or "no_vocals" in name_lower)):
             instrumental = f
 
     if not video:
@@ -149,16 +243,41 @@ def karaoke_text(seg, line_start: float, countdown: bool) -> str:
     return "".join(parts).rstrip()
 
 
-def generate_ass(result, output_ass: Path, pause: float):
+def style_name(group) -> str:
+    return "Karaoke_" + "_".join(re.sub(r"\W", "", s) or "x" for s in group)
+
+
+def generate_ass(result, output_ass: Path, pause: float, line_singers=None, colors=None):
     """Write a karaoke .ass file showing 3 lines at a time, with a dot countdown after each pause.
 
     Lines are grouped into pages separated by pauses of at least `pause` seconds. Each page
     fills the 3 slots top to bottom; when a line starts being sung, the previous one fades out
     and the line 3 positions later fades into its slot.
+
+    `line_singers` holds one tuple of singer names per segment of `result`; each distinct
+    group gets its own style whose sung colour is the singer's colour (duets: the average).
     """
+    all_segments = list(result.segments)
+    if line_singers is None or len(line_singers) != len(all_segments):
+        if line_singers is not None:
+            print(f"[WARN] {len(line_singers)} tagged lyrics lines but {len(all_segments)} aligned lines; "
+                  "singer colours disabled")
+        line_singers = [(DEFAULT_SINGER,)] * len(all_segments)
+    colors = colors or build_singer_colors(line_singers, "")
+
+    def sung_rgb(group):
+        rgbs = [colors.get(s, parse_color(SINGER_PALETTE[0])) for s in group]
+        return tuple(round(sum(c[i] for c in rgbs) / len(rgbs)) for i in range(3))
+
+    groups = sorted(set(line_singers))
     # Colors in ASS are &HAABBGGRR (BGR hex)
-    # PrimaryColour = Orange (&H0000A5FF) -> sung text
+    # PrimaryColour = singer colour -> sung text
     # SecondaryColour = White (&H00FFFFFF) -> unsung text
+    style_lines = "".join(
+        f"Style: {style_name(g)},Arial,68,{ass_color(sung_rgb(g))},&H00FFFFFF,&H00000000,&H80000000,"
+        "-1,0,0,0,100,100,0,0,1,4,2,2,40,40,80,1\n"
+        for g in groups
+    )
     header = """[Script Info]
 Title: Generated Karaoke
 ScriptType: v4.00+
@@ -168,14 +287,14 @@ WrapStyle: 2
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Karaoke,Arial,68,&H0000A5FF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,2,40,40,80,1
-
+""" + style_lines + """
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     lines = [header]
 
-    segs = [s for s in result.segments if s.words]
+    singers_of = {id(s): g for s, g in zip(all_segments, line_singers)}
+    segs = [s for s in all_segments if s.words]
     pages = []
     for i, seg in enumerate(segs):
         if i == 0 or seg.start - segs[i - 1].end >= pause:
@@ -202,7 +321,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
             lines.append(
                 f"Dialogue: 0,{format_ass_time(appear)},{format_ass_time(vanish[k] + FADE)},"
-                f"Karaoke,,0,0,0,,{tags}{text}\n"
+                f"{style_name(singers_of[id(seg)])},,0,0,0,,{tags}{text}\n"
             )
         prev_clear = vanish[-1] + FADE
 
@@ -225,6 +344,19 @@ def main():
                              "negative if it starts early")
     parser.add_argument("--keep-silence", action="store_true",
                         help="Do not trim the silence before and after the song in the final video")
+    parser.add_argument("--sep-model", default="viperx",
+                        help="Karaoke lead/backing model: viperx, becruily, anvuew, gabox, a model filename "
+                             "supported by audio-separator, or 'none' to skip lead/backing separation")
+    parser.add_argument("--align-on", choices=["lead", "vocals"], default="lead",
+                        help="Align lyrics on the lead vocal only, or on all vocals (use when lines are sung "
+                             "only by backing singers)")
+    parser.add_argument("--backing", action="store_true",
+                        help="Mix the extracted backing vocals over a supplied instrumental "
+                             "(only if that instrumental has no backing vocals)")
+    parser.add_argument("--backing-gain", type=float, default=-6.0,
+                        help="Level in dB of the backing vocals mixed over the instrumental")
+    parser.add_argument("--singer-colors", default="",
+                        help="Override singer colours, e.g. 'A=FFA500,B=00BFFF' (RRGGBB)")
     args = parser.parse_args()
 
     if args.device == "auto":
@@ -267,10 +399,27 @@ def main():
         ])
         stem_dir = temp_dir / "htdemucs" / "full_audio"
         vocals_audio = stem_dir / "vocals.wav"
+        no_vocals_audio = stem_dir / "no_vocals.wav"
+
+        # 2b. Split the vocals into lead and backing so choruses and harmonies are not mistaken for the lead
+        lead_audio, backing_audio = vocals_audio, None
+        sep_model = None if args.sep_model.lower() == "none" else SEP_MODELS.get(args.sep_model.lower(), args.sep_model)
+        if sep_model:
+            print(f"[INFO] Separating lead and backing vocals with {sep_model}...")
+            lead_audio, backing_audio = separate_lead_backing(vocals_audio, temp_dir / "karaoke", sep_model, device)
+        if args.backing and not backing_audio:
+            print("[WARN] --backing needs a karaoke model (--sep-model); ignoring it")
+        align_audio = lead_audio if args.align_on == "lead" else vocals_audio
+
         offset = 0.0
+        use_backing = False
+        generated_instrumental = not instrumental
         if not instrumental:
             instrumental = folder / "instrumental_generated.wav"
-            shutil.copy(stem_dir / "no_vocals.wav", instrumental)
+            if backing_audio:
+                mix_audio(no_vocals_audio, backing_audio, instrumental)  # keep the choruses in the backing track
+            else:
+                shutil.copy(no_vocals_audio, instrumental)
             print(f"[OK] Generated instrumental: {instrumental.name}")
         elif args.offset is not None:
             offset = args.offset
@@ -284,16 +433,22 @@ def main():
                 offset = 0.0
             else:
                 print(f"[INFO] Instrumental offset vs video: {offset:+.3f}s (confidence {confidence:.1f})")
+        if args.backing and backing_audio and not generated_instrumental:
+            use_backing = True
+            print(f"[INFO] Mixing backing vocals over the instrumental at {args.backing_gain:+.1f} dB")
 
-        # 3. Force-align LYRICS.txt to the vocals with stable-ts, one subtitle line per lyrics line
-        print(f"[INFO] Aligning lyrics using Whisper ({args.model}, lang={args.lang})...")
-        lyrics_text = lyrics_file.read_text(encoding="utf-8").strip()
+        # 3. Force-align LYRICS.txt to the lead vocal with stable-ts, one subtitle line per lyrics line
+        print(f"[INFO] Aligning lyrics using Whisper ({args.model}, lang={args.lang}, on {args.align_on})...")
+        lyrics_text, line_singers = parse_lyrics(lyrics_file.read_text(encoding="utf-8"))
+        singer_colors = build_singer_colors(line_singers, args.singer_colors)
+        if len(set(line_singers)) > 1:
+            print("[INFO] Singers: " + ", ".join(f"{s} (#{'%02X%02X%02X' % c})" for s, c in singer_colors.items()))
         model = stable_whisper.load_model(args.model, device=device)
-        result = model.align(str(vocals_audio), lyrics_text, language=args.lang, original_split=True)
+        result = model.align(str(align_audio), lyrics_text, language=args.lang, original_split=True)
 
         # 4. Generate .ass file
         ass_file = folder / f"{video.stem}_karaoke.ass"
-        generate_ass(result, ass_file, args.pause)
+        generate_ass(result, ass_file, args.pause, line_singers, singer_colors)
 
         # 5. Burn subtitles into a new copy of the video, replacing its audio with the instrumental
         output_video = folder / f"{video.stem}_karaoke.mp4"
@@ -310,12 +465,21 @@ def main():
         if cut_start > 0:
             video_filter += f",trim=start={cut_start:.3f},setpts=PTS-STARTPTS"
         audio_start = offset + cut_start
+        backing_input, audio_map = [], "1:a:0"
         if audio_start > 0:
             instrumental_input = ["-ss", f"{audio_start:.3f}", "-i", instrumental.name]
-            audio_filter = []
+            instrumental_chain = "anull"
         else:
             instrumental_input = ["-i", instrumental.name]
-            audio_filter = ["-af", f"adelay={round(-audio_start * 1000)}:all=1"] if audio_start < 0 else []
+            instrumental_chain = f"adelay={round(-audio_start * 1000)}:all=1" if audio_start < 0 else "anull"
+        audio_filter = [] if instrumental_chain == "anull" else ["-af", instrumental_chain]
+        if use_backing:
+            # The backing stem is on the video timeline (no offset); the instrumental is shifted to match it
+            backing_input = (["-ss", f"{cut_start:.3f}"] if cut_start > 0 else []) + ["-i", str(backing_audio)]
+            audio_filter = ["-filter_complex",
+                            f"[1:a]{instrumental_chain}[inst];[2:a]volume={args.backing_gain}dB[bk];"
+                            "[inst][bk]amix=inputs=2:normalize=0:duration=first,alimiter=limit=0.97[aout]"]
+            audio_map = "[aout]"
         print(f"[INFO] Burning subtitles into {output_video.name}...")
         encoders = [["-c:v", "libx264", "-crf", "18", "-preset", "fast"]]
         if device == "cuda":
@@ -327,8 +491,9 @@ def main():
                     "ffmpeg", "-y",
                     "-i", video.name,
                     *instrumental_input,
+                    *backing_input,
                     "-map", "0:v:0",
-                    "-map", "1:a:0",
+                    "-map", audio_map,
                     "-vf", video_filter,
                     *audio_filter,
                     *encoder,

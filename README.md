@@ -4,10 +4,12 @@
 
 ## Features
 
-- **Word-level lyric sync:** your `LYRICS.txt` is force-aligned to the isolated vocals (Demucs + stable-ts/Whisper). Each lyrics line becomes one subtitle line.
+- **Word-level lyric sync:** your `LYRICS.txt` is force-aligned to the **lead vocal** only (Demucs, then a karaoke lead/backing model, then stable-ts/Whisper). Backing vocals and choruses no longer confuse the alignment. Each lyrics line becomes one subtitle line.
+- **Multiple singers:** tag lyrics lines with `[A]`, `[B]`, `[A+B]`; each singer gets their own colour and duets get a blended colour.
+- **Backing vocals preserved:** a generated instrumental keeps the choruses; with your own instrumental you can mix the extracted backing vocals back in (`--backing`).
 - **Three lines at a time:** when a line starts being sung, the previous one fades out and the next one fades into its place.
 - **Countdown dots:** after a pause (default 4 s or more), the next line is preceded by `• • •` that turn orange one by one, right before the singing starts.
-- **Orange sweep:** each word fills from white to orange as it is sung.
+- **Colour sweep:** each word fills from white to the singer's colour (orange by default) as it is sung.
 - **Automatic instrumental sync:** if your instrumental starts earlier or later than the video's audio, the offset is detected and corrected.
 - **Silence trimming:** silence before and after the song is cut from the final video (a 0.3 s margin is kept).
 - **GPU support:** Demucs, Whisper and the final video encode use an NVIDIA GPU when available.
@@ -31,8 +33,12 @@ python -m venv karaoke_venv
 
 # 2. Install dependencies
 pip install --upgrade pip
-pip install stable-ts demucs
+pip install stable-ts demucs "audio-separator[gpu]" audioread
 ```
+
+On first use, the karaoke model (about 0.9 GB) is downloaded into the `models/` folder next to the script.
+
+> If you install the CUDA build of PyTorch (below) **after** this step, or reinstall `audio-separator`, pin your torch version so pip does not swap it for the CPU build, e.g. with a constraints file containing `torch==2.11.0+cu128` and `torchaudio==2.11.0+cu128`, and pass `-c constraints.txt`.
 
 ### GPU acceleration (NVIDIA)
 
@@ -62,7 +68,7 @@ my_song/
 └── instrumental.mp3     # optional: .wav, .mp3, .flac or .m4a, name containing "instrumental"
 ```
 
-- If no instrumental is provided, Demucs generates one.
+- If no instrumental is provided, one is generated (music plus the backing vocals) as `instrumental_generated.wav`.
 - Keep each lyrics line reasonably short (about 48 characters); longer lines are squeezed horizontally to fit.
 
 ## Usage
@@ -88,15 +94,52 @@ python make_karaoke.py ./my_song --lang fr --model medium
 | `--offset` | auto | Seconds the instrumental lags behind the video; negative if it starts early. Skips auto-detection |
 | `--keep-silence` | off | Do not trim silence before and after the song |
 | `--keep-temp` | off | Keep the temporary `_temp_karaoke` folder |
+| `--sep-model` | `viperx` | Lead/backing karaoke model: `viperx`, `becruily`, `anvuew`, `gabox`, any filename supported by audio-separator, or `none` to skip |
+| `--align-on` | `lead` | Align on the `lead` vocal or on all `vocals` (use when some lines are sung only by backing singers) |
+| `--backing` | off | Mix the extracted backing vocals over a supplied instrumental |
+| `--backing-gain` | `-6` | Level in dB of the backing vocals mixed in |
+| `--singer-colors` | palette | Override singer colours, e.g. `A=FFA500,B=00BFFF` (RRGGBB) |
+
+## Multiple singers
+
+Start a line of `LYRICS.txt` with a tag. Untagged lines keep the previous line's tag (default `A`):
+
+```text
+[A] She'll never know what's eating me alive
+A hungry demigod that will not be denied
+[B] I am foundering on the absence of desire meant for me
+[A+B] On a wing of innocence, fly me outta here
+```
+
+- Sung text sweeps from white to the singer's colour. Default palette: `A` orange, `B` blue, `C` pink, `D` green, `E` yellow, `F` red.
+- A duet line (`[A+B]`) uses the average of its singers' colours.
+- Tags are removed before alignment. Singers are per line, not per word.
+
+## Choosing a karaoke model
+
+| `--sep-model` | Notes |
+|---|---|
+| `viperx` (default) | Mel-Band RoFormer by aufr33 and viperx, SDR 10.20. About 0.9 GB, fits in 6 GB of GPU memory, the most consistent choice |
+| `becruily` | BS-RoFormer by frazer and becruily. About 0.2 GB. Often better at telling lead from backing in harmonies and duets |
+| `anvuew` | BS-RoFormer by anvuew, SDR about 10.2. Can leak lead vocals into the backing stem |
+| `gabox` | Mel-Band RoFormer v2 by Gabox |
+
+Try `becruily` first if a song's lead is mixed up with its harmonies. Higher-scoring models exist on the MVSEP website but cannot be run locally.
+
+## Backing vocals and your own instrumental
+
+- **No instrumental supplied:** the generated instrumental is the music plus the extracted backing vocals, so choruses are kept.
+- **Instrumental supplied:** it is used as is, for the best instrument quality. Add `--backing` to mix the extracted backing vocals under it (default -6 dB). The extracted backing is lower quality than your clean instrumental, so keep it quiet, and only use `--backing` when your instrumental has no backing vocals, otherwise they will be doubled.
 
 ## How it works
 
 1. Extract the audio from the video.
-2. Separate vocals from music with Demucs (always, so alignment runs on clean vocals).
-3. Detect how far the instrumental is offset from the video (if you supplied one).
-4. Align `LYRICS.txt` to the vocals with stable-ts.
-5. Write the `.ass` subtitle file (three-line display, countdown dots, orange sweep).
-6. Burn the subtitles into a copy of the video, replacing the audio with the instrumental and trimming the silence.
+2. Separate vocals from music with Demucs.
+3. Split the vocals into lead and backing with a karaoke model.
+4. Detect how far the instrumental is offset from the video (if you supplied one).
+5. Align `LYRICS.txt` to the lead vocal with stable-ts.
+6. Write the `.ass` subtitle file (three-line display, countdown dots, per-singer colours).
+7. Burn the subtitles into a copy of the video, replacing the audio with the instrumental (plus optional backing vocals) and trimming the silence.
 
 ## Outputs
 
