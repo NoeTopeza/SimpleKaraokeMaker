@@ -1,0 +1,352 @@
+import argparse
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+import numpy as np
+import stable_whisper
+import torch
+
+VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm"}
+AUDIO_EXTS = {".wav", ".mp3", ".flac", ".m4a"}
+
+FADE = 0.3             # seconds for a line to fade in or out
+HOLD = 1.0             # seconds the last line before a pause stays after being sung
+LEAD_IN = 1.0          # seconds a new page is visible before its countdown starts
+DOT_STEP = 0.6         # seconds between each countdown dot turning orange
+SLOT_Y = (820, 910, 1000)  # bottom of each of the 3 on-screen line slots (PlayResY 1080)
+MAX_LINE_CHARS = 48    # longer lines get squeezed horizontally so they never wrap into another slot
+DOT = "\u2022"
+TRIM_MARGIN = 0.3      # seconds of silence kept before and after the song when trimming
+
+
+def run_cmd(cmd, cwd=None):
+    """Run a shell command and raise an error if it fails."""
+    print(f"\n[CMD] {' '.join(map(str, cmd))}")
+    result = subprocess.run(cmd, cwd=cwd)
+    if result.returncode != 0:
+        raise RuntimeError(f"Command failed with exit code {result.returncode}")
+
+
+def find_inputs(folder: Path):
+    """Locate video, lyrics, and optional instrumental in the target folder."""
+    video = None
+    lyrics = None
+    instrumental = None
+
+    for f in sorted(folder.iterdir()):
+        if not f.is_file():
+            continue
+        name_lower = f.name.lower()
+        ext = f.suffix.lower()
+
+        if ext in VIDEO_EXTS and "_karaoke" not in name_lower and video is None:
+            video = f
+        elif name_lower == "lyrics.txt":
+            lyrics = f
+        elif ext in AUDIO_EXTS and ("instrumental" in name_lower or "no_vocals" in name_lower):
+            instrumental = f
+
+    if not video:
+        sys.exit(f"Error: No video file found in {folder}")
+    if not lyrics:
+        sys.exit(f"Error: No LYRICS.txt found in {folder}")
+
+    return video, lyrics, instrumental
+
+
+def load_mono(path: Path, sr: int = 8000) -> np.ndarray:
+    """Decode any audio/video file to a mono float32 signal at `sr` Hz."""
+    proc = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"],
+        capture_output=True, check=True,
+    )
+    return np.frombuffer(proc.stdout, dtype=np.float32)
+
+
+def media_duration(path: Path) -> float:
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True, check=True,
+    )
+    return float(proc.stdout.strip())
+
+
+def audible_range(path: Path, threshold_db: float = -50.0, window: float = 0.05, sr: int = 8000):
+    """Return (start, end) in seconds of the part of the file louder than `threshold_db` dBFS."""
+    samples = load_mono(path, sr)
+    block = int(sr * window)
+    frames = samples[: len(samples) // block * block].reshape(-1, block)
+    loud = np.flatnonzero(np.sqrt((frames ** 2).mean(axis=1)) > 10 ** (threshold_db / 20))
+    if not len(loud):
+        return 0.0, len(samples) / sr
+    return loud[0] * window, (loud[-1] + 1) * window
+
+
+def onset_envelope(path: Path, sr: int = 8000, rate: int = 1000) -> np.ndarray:
+    """Decode audio to mono and return its positive amplitude changes sampled at `rate` Hz."""
+    samples = load_mono(path, sr)
+    block = sr // rate
+    env = np.abs(samples[: len(samples) // block * block]).reshape(-1, block).mean(axis=1)
+    onset = np.maximum(np.diff(env), 0.0)
+    return onset - onset.mean()
+
+
+def find_audio_offset(reference: Path, other: Path, max_shift: float = 30.0, rate: int = 1000):
+    """Return (seconds `other` lags behind `reference`, confidence z-score) via cross-correlation."""
+    a = onset_envelope(reference, rate=rate)
+    b = onset_envelope(other, rate=rate)
+    nfft = 1 << (len(a) + len(b) - 1).bit_length()
+    corr = np.fft.irfft(np.conj(np.fft.rfft(a, nfft)) * np.fft.rfft(b, nfft), nfft)
+    max_lag = int(max_shift * rate)
+    lags = np.concatenate([np.arange(0, max_lag + 1), np.arange(-max_lag, 0)])
+    values = np.concatenate([corr[: max_lag + 1], corr[-max_lag:]])
+    best = int(np.argmax(values))
+    confidence = (values[best] - values.mean()) / (values.std() + 1e-12)
+    return lags[best] / rate, confidence
+
+
+def format_ass_time(seconds: float) -> str:
+    """Convert seconds to ASS timestamp format (H:MM:SS.cc)."""
+    total_cs = int(round(max(0.0, seconds) * 100))
+    hrs, rem = divmod(total_cs, 360000)
+    mins, rem = divmod(rem, 6000)
+    secs, cs = divmod(rem, 100)
+    return f"{hrs}:{mins:02d}:{secs:02d}.{cs:02d}"
+
+
+def karaoke_text(seg, line_start: float, countdown: bool) -> str:
+    """Build the \\k-tagged text of one line, timed relative to when the line appears."""
+    cursor = round(line_start * 100)
+
+    def until(t: float) -> int:
+        nonlocal cursor
+        dur = max(0, round(t * 100) - cursor)
+        cursor += dur
+        return dur
+
+    parts = []
+    if countdown:
+        # Three dots turn orange one by one (\k switches instantly), the last one a step before the line starts
+        step = min(DOT_STEP, (seg.start - line_start) / 3)
+        wait = until(seg.start - 3 * step)
+        if wait:
+            parts.append(f"{{\\k{wait}}}")
+        for n in range(3):
+            parts.append(f"{{\\k{until(seg.start - (2 - n) * step)}}}{DOT} ")
+
+    for i, w in enumerate(seg.words):
+        gap = until(w.start)
+        if gap:
+            parts.append(f"{{\\k{gap}}}")
+        dur = max(1, round(w.end * 100) - cursor)
+        cursor += dur
+        word_text = w.word.replace("\n", " ")
+        if i == 0:
+            word_text = word_text.lstrip()
+        parts.append(f"{{\\kf{dur}}}{word_text}")
+
+    return "".join(parts).rstrip()
+
+
+def generate_ass(result, output_ass: Path, pause: float):
+    """Write a karaoke .ass file showing 3 lines at a time, with a dot countdown after each pause.
+
+    Lines are grouped into pages separated by pauses of at least `pause` seconds. Each page
+    fills the 3 slots top to bottom; when a line starts being sung, the previous one fades out
+    and the line 3 positions later fades into its slot.
+    """
+    # Colors in ASS are &HAABBGGRR (BGR hex)
+    # PrimaryColour = Orange (&H0000A5FF) -> sung text
+    # SecondaryColour = White (&H00FFFFFF) -> unsung text
+    header = """[Script Info]
+Title: Generated Karaoke
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+WrapStyle: 2
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Karaoke,Arial,68,&H0000A5FF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,2,40,40,80,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    lines = [header]
+
+    segs = [s for s in result.segments if s.words]
+    pages = []
+    for i, seg in enumerate(segs):
+        if i == 0 or seg.start - segs[i - 1].end >= pause:
+            pages.append([])
+        pages[-1].append(seg)
+
+    fade_ms = int(FADE * 1000)
+    prev_clear = 0.0
+    for page in pages:
+        show = max(prev_clear, page[0].start - 3 * DOT_STEP - LEAD_IN)
+        vanish = [
+            max(page[k + 1].start, seg.end) if k + 1 < len(page) else seg.end + HOLD
+            for k, seg in enumerate(page)
+        ]
+        for k, seg in enumerate(page):
+            # A slot is reused only once its previous line has fully faded out
+            appear = show if k < 3 else vanish[k - 3] + FADE
+            countdown = k == 0
+            text = karaoke_text(seg, appear, countdown)
+
+            visible_len = len("".join(w.word for w in seg.words).strip()) + (6 if countdown else 0)
+            squeeze = f"\\fscx{100 * MAX_LINE_CHARS // visible_len}" if visible_len > MAX_LINE_CHARS else ""
+            tags = f"{{\\an2\\pos(960,{SLOT_Y[k % 3]})\\fad({fade_ms},{fade_ms}){squeeze}}}"
+
+            lines.append(
+                f"Dialogue: 0,{format_ass_time(appear)},{format_ass_time(vanish[k] + FADE)},"
+                f"Karaoke,,0,0,0,,{tags}{text}\n"
+            )
+        prev_clear = vanish[-1] + FADE
+
+    output_ass.write_text("".join(lines), encoding="utf-8")
+    print(f"[OK] Saved subtitles to: {output_ass}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Generate karaoke .ass and burn into video.")
+    parser.add_argument("folder", type=Path, help="Folder containing video, LYRICS.txt, and optional instrumental")
+    parser.add_argument("--lang", default="en", help="Language code for alignment (e.g., en, fr, es)")
+    parser.add_argument("--model", default="base", help="Whisper model size (tiny, base, small, medium, large-v3)")
+    parser.add_argument("--keep-temp", action="store_true", help="Keep temporary extracted audio files")
+    parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto",
+                        help="Device for Demucs and Whisper (auto = GPU if available)")
+    parser.add_argument("--pause", type=float, default=4.0,
+                        help="Silence (seconds) between lines that starts a new page with a dot countdown")
+    parser.add_argument("--offset", type=float, default=None,
+                        help="Seconds the instrumental lags behind the video (default: auto-detect); "
+                             "negative if it starts early")
+    parser.add_argument("--keep-silence", action="store_true",
+                        help="Do not trim the silence before and after the song in the final video")
+    args = parser.parse_args()
+
+    if args.device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    elif args.device == "cuda" and not torch.cuda.is_available():
+        sys.exit("Error: --device cuda requested but PyTorch cannot see a CUDA GPU")
+    else:
+        device = args.device
+    print(f"[INFO] Device: {device}" + (f" ({torch.cuda.get_device_name(0)})" if device == "cuda" else ""))
+
+    # PowerShell turns a quoted path ending in '\' (e.g. '.\My Song\') into 'My Song"'
+    folder = Path(str(args.folder).strip().strip('"\'')).resolve()
+    if not folder.is_dir():
+        sys.exit(f"Error: Folder not found: {folder}")
+    video, lyrics_file, instrumental = find_inputs(folder)
+    print(f"[INFO] Video: {video.name}")
+    print(f"[INFO] Lyrics: {lyrics_file.name}")
+    print(f"[INFO] Instrumental: {instrumental.name if instrumental else 'Not found (will use Demucs output)'}")
+
+    temp_dir = folder / "_temp_karaoke"
+    temp_dir.mkdir(exist_ok=True)
+    extracted_audio = temp_dir / "full_audio.wav"
+
+    try:
+        # 1. Extract original audio from video
+        run_cmd([
+            "ffmpeg", "-y", "-i", str(video),
+            "-vn", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2",
+            str(extracted_audio)
+        ])
+
+        # 2. Isolate vocals with Demucs; alignment must run on vocals only, not the full mix
+        print("[INFO] Running Demucs to isolate vocals for alignment...")
+        run_cmd([
+            sys.executable, "-m", "demucs",
+            "--two-stems=vocals",
+            "-d", device,
+            "-o", str(temp_dir),
+            str(extracted_audio)
+        ])
+        stem_dir = temp_dir / "htdemucs" / "full_audio"
+        vocals_audio = stem_dir / "vocals.wav"
+        offset = 0.0
+        if not instrumental:
+            instrumental = folder / "instrumental_generated.wav"
+            shutil.copy(stem_dir / "no_vocals.wav", instrumental)
+            print(f"[OK] Generated instrumental: {instrumental.name}")
+        elif args.offset is not None:
+            offset = args.offset
+            print(f"[INFO] Using instrumental offset from --offset: {offset:+.3f}s")
+        else:
+            # The Demucs no_vocals stem is in sync with the video, so it is the reference for the instrumental
+            offset, confidence = find_audio_offset(stem_dir / "no_vocals.wav", instrumental)
+            if confidence < 8:
+                print(f"[WARN] Could not reliably sync the instrumental (best guess {offset:+.3f}s, "
+                      f"confidence {confidence:.1f}); using it unshifted. Use --offset to set it manually.")
+                offset = 0.0
+            else:
+                print(f"[INFO] Instrumental offset vs video: {offset:+.3f}s (confidence {confidence:.1f})")
+
+        # 3. Force-align LYRICS.txt to the vocals with stable-ts, one subtitle line per lyrics line
+        print(f"[INFO] Aligning lyrics using Whisper ({args.model}, lang={args.lang})...")
+        lyrics_text = lyrics_file.read_text(encoding="utf-8").strip()
+        model = stable_whisper.load_model(args.model, device=device)
+        result = model.align(str(vocals_audio), lyrics_text, language=args.lang, original_split=True)
+
+        # 4. Generate .ass file
+        ass_file = folder / f"{video.stem}_karaoke.ass"
+        generate_ass(result, ass_file, args.pause)
+
+        # 5. Burn subtitles into a new copy of the video, replacing its audio with the instrumental
+        output_video = folder / f"{video.stem}_karaoke.mp4"
+        # Cut points on the video timeline: where the (shifted) instrumental is audible, plus a small margin
+        cut_start, cut_end = 0.0, media_duration(video)
+        if not args.keep_silence:
+            audible_start, audible_end = audible_range(instrumental)
+            cut_start = max(cut_start, audible_start - offset - TRIM_MARGIN)
+            cut_end = min(cut_end, audible_end - offset + TRIM_MARGIN)
+            print(f"[INFO] Trimming silence: keeping {cut_start:.2f}s to {cut_end:.2f}s of the video")
+
+        # Video is trimmed after the ass filter so subtitles keep the original video timing
+        video_filter = f"ass={ass_file.name}"
+        if cut_start > 0:
+            video_filter += f",trim=start={cut_start:.3f},setpts=PTS-STARTPTS"
+        audio_start = offset + cut_start
+        if audio_start > 0:
+            instrumental_input = ["-ss", f"{audio_start:.3f}", "-i", instrumental.name]
+            audio_filter = []
+        else:
+            instrumental_input = ["-i", instrumental.name]
+            audio_filter = ["-af", f"adelay={round(-audio_start * 1000)}:all=1"] if audio_start < 0 else []
+        print(f"[INFO] Burning subtitles into {output_video.name}...")
+        encoders = [["-c:v", "libx264", "-crf", "18", "-preset", "fast"]]
+        if device == "cuda":
+            encoders.insert(0, ["-c:v", "h264_nvenc", "-rc", "vbr", "-cq", "19", "-preset", "p5"])
+        for i, encoder in enumerate(encoders):
+            try:
+                # Running with cwd=folder avoids Windows path-escaping issues in FFmpeg's ass filter
+                run_cmd([
+                    "ffmpeg", "-y",
+                    "-i", video.name,
+                    *instrumental_input,
+                    "-map", "0:v:0",
+                    "-map", "1:a:0",
+                    "-vf", video_filter,
+                    *audio_filter,
+                    *encoder,
+                    "-c:a", "aac", "-b:a", "192k",
+                    "-t", f"{cut_end - cut_start:.3f}",
+                    output_video.name
+                ], cwd=folder)
+                print(f"[DONE] Karaoke video created: {output_video}")
+                break
+            except RuntimeError as e:
+                if i < len(encoders) - 1:
+                    print(f"[WARN] {encoder[1]} encoding failed ({e}), retrying with {encoders[i + 1][1]}...")
+                else:
+                    print(f"[WARN] Video burning failed ({e}), but your .ass file is ready at: {ass_file}")
+    finally:
+        if not args.keep_temp and temp_dir.exists():
+            shutil.rmtree(temp_dir)
+
+
+if __name__ == "__main__":
+    main()
