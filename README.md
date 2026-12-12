@@ -68,6 +68,11 @@ my_song/
 └── instrumental.mp3     # optional: .wav, .mp3, .flac or .m4a, name containing "instrumental"
 ```
 
+- **File names do not have to match.** The script finds the files itself:
+  - *Lyrics:* `LYRICS.txt`, otherwise a `.txt` with "lyric" in its name, otherwise any `.txt`.
+  - *Instrumental:* a file with "instrumental" (or "no_vocals") in its name (audio or video), otherwise an audio-only file (`.wav`, `.mp3`, `.flac`, `.m4a`, `.ogg`, `.opus`, `.aac`, `.wma`, `.aiff`).
+  - *Video:* the remaining video file (`.mp4`, `.mkv`, `.mov`, `.webm`, `.avi`, `.m4v`), found by elimination.
+  - If several files match a role, the first by name is used and a warning lists the others. Output files from earlier runs (`*_karaoke*`, `instrumental_generated*`) are ignored.
 - If no instrumental is provided, one is generated (music plus the backing vocals) as `instrumental_generated.wav`.
 - Keep each lyrics line reasonably short (about 48 characters); longer lines are squeezed horizontally to fit.
 

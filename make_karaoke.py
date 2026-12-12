@@ -9,8 +9,8 @@ import numpy as np
 import stable_whisper
 import torch
 
-VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm"}
-AUDIO_EXTS = {".wav", ".mp3", ".flac", ".m4a"}
+VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"}
+AUDIO_EXTS = {".wav", ".mp3", ".flac", ".m4a", ".ogg", ".opus", ".aac", ".wma", ".aiff"}
 
 FADE = 0.3             # seconds for a line to fade in or out
 HOLD = 1.0             # seconds the last line before a pause stays after being sung
@@ -122,29 +122,48 @@ def ass_color(rgb) -> str:
 
 
 def find_inputs(folder: Path):
-    """Locate video, lyrics, and optional instrumental in the target folder."""
-    video = None
-    lyrics = None
-    instrumental = None
+    """Locate lyrics, optional instrumental and video in the target folder, whatever they are named.
 
-    for f in sorted(folder.iterdir()):
-        if not f.is_file():
-            continue
-        name_lower = f.name.lower()
-        ext = f.suffix.lower()
+    Lyrics: LYRICS.txt, else a .txt with "lyric" in its name, else any .txt.
+    Instrumental: a file with "instrumental" (or "no_vocals") in its name, else an audio-only file.
+    Video: the remaining video file, taken by elimination.
+    """
+    files = [
+        f for f in sorted(folder.iterdir())
+        if f.is_file() and "_karaoke" not in f.name.lower() and "instrumental_generated" not in f.name.lower()
+    ]
 
-        if ext in VIDEO_EXTS and "_karaoke" not in name_lower and video is None:
-            video = f
-        elif name_lower == "lyrics.txt":
-            lyrics = f
-        elif (ext in AUDIO_EXTS and "instrumental_generated" not in name_lower
-              and ("instrumental" in name_lower or "no_vocals" in name_lower)):
-            instrumental = f
+    def pick(candidates, what):
+        if len(candidates) > 1:
+            print(f"[WARN] Several {what} candidates ({', '.join(c.name for c in candidates)}); "
+                  f"using {candidates[0].name}. Rename the others or move them out of the folder.")
+        return candidates[0] if candidates else None
+
+    # Lyrics
+    texts = [f for f in files if f.suffix.lower() == ".txt"]
+    lyrics = pick(
+        [f for f in texts if f.name.lower() == "lyrics.txt"]
+        or [f for f in texts if "lyric" in f.name.lower()]
+        or texts,
+        "lyrics",
+    )
+
+    # Instrumental: named as such (audio files first), otherwise any audio-only file
+    media = [f for f in files if f.suffix.lower() in VIDEO_EXTS | AUDIO_EXTS]
+    named = [f for f in media if "instrumental" in f.name.lower() or "no_vocals" in f.name.lower()]
+    instrumental = pick(
+        [f for f in named if f.suffix.lower() in AUDIO_EXTS] or named
+        or [f for f in media if f.suffix.lower() in AUDIO_EXTS],
+        "instrumental",
+    )
+
+    # Video: what is left
+    video = pick([f for f in media if f.suffix.lower() in VIDEO_EXTS and f != instrumental], "video")
 
     if not video:
-        sys.exit(f"Error: No video file found in {folder}")
+        sys.exit(f"Error: No video file found in {folder} (besides the instrumental)")
     if not lyrics:
-        sys.exit(f"Error: No LYRICS.txt found in {folder}")
+        sys.exit(f"Error: No lyrics text file (.txt) found in {folder}")
 
     return video, lyrics, instrumental
 
@@ -461,7 +480,9 @@ def main():
             print(f"[INFO] Trimming silence: keeping {cut_start:.2f}s to {cut_end:.2f}s of the video")
 
         # Video is trimmed after the ass filter so subtitles keep the original video timing
-        video_filter = f"ass={ass_file.name}"
+        # (a safely named copy avoids FFmpeg filter escaping problems with ' , [ ] : in the video's file name)
+        shutil.copy(ass_file, temp_dir / "subs.ass")
+        video_filter = f"ass={temp_dir.name}/subs.ass"
         if cut_start > 0:
             video_filter += f",trim=start={cut_start:.3f},setpts=PTS-STARTPTS"
         audio_start = offset + cut_start
