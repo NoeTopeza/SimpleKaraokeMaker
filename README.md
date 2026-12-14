@@ -8,7 +8,7 @@
 - **Multiple singers:** tag lyrics lines with `[A]`, `[B]`, `[A+B]`; each singer gets their own colour and duets get a blended colour.
 - **Backing vocals preserved:** a generated instrumental keeps the choruses; with your own instrumental you can mix the extracted backing vocals back in (`--backing`).
 - **Three lines at a time:** when a line starts being sung, the previous one fades out and the next one fades into its place.
-- **Countdown dots:** after a pause (default 4 s or more), the next line is preceded by `• • •` that turn orange one by one, right before the singing starts.
+- **Countdown dots:** after a pause (default 2.5 s or more), the next line is not shown in advance. It appears shortly before it is sung, preceded by `• • •` that turn orange one by one.
 - **Colour sweep:** each word fills from white to the singer's colour (orange by default) as it is sung.
 - **Automatic instrumental sync:** if your instrumental starts earlier or later than the video's audio, the offset is detected and corrected.
 - **Silence trimming:** silence before and after the song is cut from the final video (a 0.3 s margin is kept).
@@ -84,7 +84,12 @@ python make_karaoke.py ./my_song
 
 # French song, higher alignment accuracy
 python make_karaoke.py ./my_song --lang fr --model medium
+
+# Several songs in a row, with the same options
+python make_karaoke.py ./Projects/A ./Projects/B ./Projects/C --lang en
 ```
+
+By default the console only shows the files picked for each song, the progress bars and the result. Everything else (commands, model output, alignment details, warnings) is appended to `make_karaoke_logs.log` next to the script; add `-v` to also see it in the console. When several folders are given, a failing folder is reported and skipped, and the others still run.
 
 > **PowerShell tip:** if the folder name contains spaces, avoid a trailing backslash (`'.\My Song'`, not `'.\My Song\'`). The script tolerates it, but other tools may not.
 
@@ -95,7 +100,8 @@ python make_karaoke.py ./my_song --lang fr --model medium
 | `--lang` | `en` | Language code for alignment (`en`, `fr`, `es`, ...) |
 | `--model` | `base` | Whisper model: `tiny`, `base`, `small`, `medium`, `large-v3` |
 | `--device` | `auto` | `auto` (GPU if available), `cuda` or `cpu` |
-| `--pause` | `4.0` | Silence in seconds between lines that triggers a new page with the dot countdown |
+| `--pause` | `2.5` | Gap in seconds after a line beyond which the next line waits and gets the dot countdown |
+| `-v`, `--verbose` | off | Show full details in the console (always written to `make_karaoke_logs.log`) |
 | `--offset` | auto | Seconds the instrumental lags behind the video; negative if it starts early. Skips auto-detection |
 | `--keep-silence` | off | Do not trim silence before and after the song |
 | `--keep-temp` | off | Keep the temporary `_temp_karaoke` folder |
@@ -171,6 +177,7 @@ Constants at the top of `make_karaoke.py`:
 
 - **Words flash by or lag in one section:** the alignment struggled there. Try a larger model (`--model medium`) and check that `LYRICS.txt` matches what is actually sung (repeated verses must be written out in full).
 - **`Line could not be aligned reliably` warning:** that lyrics line stayed squeezed after the automatic retry. Check that the line is really sung in the song and spelled as sung, or try a larger `--model`.
-- **Messages about `cublasLt64_13.dll` / onnxruntime CUDA 13:** harmless. The karaoke models run through PyTorch, which does use your GPU.
+- **A song failed:** the console shows the error and the last lines of the failing command; the full traceback is in `make_karaoke_logs.log`.
+- **Messages about `cublasLt64_13.dll` / onnxruntime CUDA 13 (in the log or with `-v`):** harmless. The karaoke models run through PyTorch, which does use your GPU.
 - **Warning about instrumental sync:** the instrumental could not be matched to the video (different mix or edit). Set the shift manually with `--offset`.
 - **`--device cuda` fails:** PyTorch cannot see the GPU; reinstall the CUDA build as described above.

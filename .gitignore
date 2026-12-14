@@ -3,3 +3,4 @@ AGENTS.md
 .agent-scripts/
 models/
 __pycache__/
+make_karaoke_logs.log

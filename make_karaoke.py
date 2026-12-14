@@ -4,11 +4,16 @@ import re
 import shutil
 import subprocess
 import sys
+import traceback
+import warnings
+from collections import deque
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 import numpy as np
 import stable_whisper
 import torch
+from tqdm import tqdm
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"}
 AUDIO_EXTS = {".wav", ".mp3", ".flac", ".m4a", ".ogg", ".opus", ".aac", ".wma", ".aiff"}
@@ -36,12 +41,99 @@ SINGER_PALETTE = ["FFA500", "00BFFF", "FF4FD8", "7CFC00", "FFE000", "FF5050"]
 DEFAULT_SINGER = "A"
 
 
-def run_cmd(cmd, cwd=None, env=None):
-    """Run a shell command and raise an error if it fails."""
-    print(f"\n[CMD] {' '.join(map(str, cmd))}")
-    result = subprocess.run(cmd, cwd=cwd, env=env)
-    if result.returncode != 0:
-        raise RuntimeError(f"Command failed with exit code {result.returncode}")
+LOG_FILE = Path(__file__).resolve().parent / "make_karaoke_logs.log"
+BAR_RE = re.compile(r"\d+%\|")
+LABEL_WIDTH = 20
+BAR_COLS = 70
+VERBOSE = False
+_log_handle = None
+
+
+class KaraokeError(Exception):
+    """A problem with one song folder (missing files...) that should not stop the other folders."""
+
+
+def log(msg: str = "", console: bool = False):
+    """Append a line to the log file; also print it when `console` is set or in verbose mode."""
+    global _log_handle
+    if _log_handle is None:
+        _log_handle = LOG_FILE.open("a", encoding="utf-8", buffering=1)
+    for line in str(msg).splitlines() or [""]:
+        _log_handle.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {line}\n")
+    if console or VERBOSE:
+        print(msg, flush=True)
+
+
+def log_warning(message, category, filename, lineno, file=None, line=None):
+    log(f"[PYWARN] {category.__name__}: {message}")
+
+
+def run_cmd(cmd, cwd=None, env=None, label=None, duration=None):
+    """Run a command and raise an error if it fails.
+
+    All output goes to the log file. The console only shows the command's progress bars,
+    prefixed with `label`, unless --verbose is on. For FFmpeg, pass `duration` (seconds of
+    output) to get a progress bar.
+    """
+    if duration:
+        cmd = [cmd[0], "-progress", "pipe:1", "-nostats", *cmd[1:]]
+    log(f"[CMD] {' '.join(map(str, cmd))}")
+    env = dict(env or os.environ, TQDM_NCOLS=str(BAR_COLS))
+    prefix = f"{label:<{LABEL_WIDTH}}: " if label else ""
+    bar = None
+    if duration:
+        bar = tqdm(total=round(float(duration), 1), unit="s", ncols=LABEL_WIDTH + BAR_COLS, desc=f"{label:<{LABEL_WIDTH}}",
+                   bar_format="{desc}: {percentage:3.0f}%|{bar}| {n:.0f}/{total:.0f}s [{elapsed}<{remaining}]")
+
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    tail = deque(maxlen=25)
+    pending, bar_open, last_bar = b"", False, None
+    try:
+        while chunk := proc.stdout.read1(65536):
+            pending += chunk
+            *parts, pending = re.split(rb"[\r\n]", pending)
+            for raw in parts:
+                text = raw.decode("utf-8", "replace").rstrip()
+                if not text:
+                    continue
+                if bar is not None and text.startswith("out_time_us="):
+                    value = text.partition("=")[2]
+                    if value.isdigit():
+                        bar.n = min(int(value) / 1e6, bar.total)
+                        bar.refresh()
+                    continue
+                if duration and re.match(r"^[\w.]+=", text):
+                    continue  # other FFmpeg -progress keys
+                if BAR_RE.search(text):
+                    text = re.sub(r"(\d+\.\d{2})\d+", r"\1", text)
+                    last_bar = text
+                    if VERBOSE or label:
+                        sys.stdout.write(f"\r{prefix if not VERBOSE else ''}{text}")
+                        sys.stdout.flush()
+                        bar_open = True
+                    continue
+                tail.append(text)
+                if VERBOSE and bar_open:
+                    print()
+                    bar_open = False
+                log(text)
+        proc.wait()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    if bar_open:
+        print()
+    if last_bar:
+        log(last_bar)
+    if bar is not None:
+        if proc.returncode == 0:
+            bar.n = bar.total
+        bar.close()
+    if proc.returncode != 0:
+        if not VERBOSE:
+            print("\n".join(tail))
+        raise RuntimeError(f"Command failed with exit code {proc.returncode}")
 
 
 def separate_lead_backing(vocals: Path, out_dir: Path, model: str, device: str):
@@ -59,7 +151,7 @@ def separate_lead_backing(vocals: Path, out_dir: Path, model: str, device: str):
         sys.executable, "-c", "from audio_separator.utils.cli import main; main()",
         str(vocals), "-m", model, "--model_file_dir", str(MODEL_DIR),
         "--output_dir", str(out_dir), "--output_format", "WAV",
-    ], env=env)
+    ], env=env, label="Lead/backing split")
     lead = next(iter(sorted(out_dir.glob("*(Vocals)*.wav"))), None)
     backing = next(iter(sorted(out_dir.glob("*(Instrumental)*.wav"))), None)
     if not lead or not backing:
@@ -75,7 +167,7 @@ def mix_audio(first: Path, second: Path, output: Path, second_gain_db: float = 0
         "-filter_complex",
         f"[1:a]volume={second_gain_db}dB[b];[0:a][b]amix=inputs=2:normalize=0:duration=longest,alimiter=limit=0.97",
         str(output),
-    ])
+    ], label="Mixing audio", duration=media_duration(first))
 
 
 TAG_RE = re.compile(r"^\s*\[\s*([^\]\[+]+?(?:\s*\+\s*[^\]\[+]+?)*)\s*\]\s*(.*)$")
@@ -136,8 +228,8 @@ def find_inputs(folder: Path):
 
     def pick(candidates, what):
         if len(candidates) > 1:
-            print(f"[WARN] Several {what} candidates ({', '.join(c.name for c in candidates)}); "
-                  f"using {candidates[0].name}. Rename the others or move them out of the folder.")
+            log(f"[WARN] Several {what} candidates ({', '.join(c.name for c in candidates)}); "
+                f"using {candidates[0].name}. Rename the others or move them out of the folder.", console=True)
         return candidates[0] if candidates else None
 
     # Lyrics
@@ -162,9 +254,9 @@ def find_inputs(folder: Path):
     video = pick([f for f in media if f.suffix.lower() in VIDEO_EXTS and f != instrumental], "video")
 
     if not video:
-        sys.exit(f"Error: No video file found in {folder} (besides the instrumental)")
+        raise KaraokeError(f"No video file found in {folder} (besides the instrumental)")
     if not lyrics:
-        sys.exit(f"Error: No lyrics text file (.txt) found in {folder}")
+        raise KaraokeError(f"No lyrics text file (.txt) found in {folder}")
 
     return video, lyrics, instrumental
 
@@ -276,9 +368,10 @@ def style_name(group) -> str:
 def generate_ass(result, output_ass: Path, pause: float, line_singers=None, colors=None):
     """Write a karaoke .ass file showing 3 lines at a time, with a dot countdown after each pause.
 
-    Lines are grouped into pages separated by pauses of at least `pause` seconds. Each page
-    fills the 3 slots top to bottom; when a line starts being sung, the previous one fades out
-    and the line 3 positions later fades into its slot.
+    Lines are grouped into pages separated by pauses of at least `pause` seconds: a line sung
+    after such a pause is not shown in advance; it appears shortly before, with the countdown.
+    Each page fills the 3 slots top to bottom; when a line starts being sung, the previous one
+    fades out and the line 3 positions later fades into its slot.
 
     `line_singers` holds one tuple of singer names per segment of `result`; each distinct
     group gets its own style whose sung colour is the singer's colour (duets: the average).
@@ -286,8 +379,8 @@ def generate_ass(result, output_ass: Path, pause: float, line_singers=None, colo
     all_segments = list(result.segments)
     if line_singers is None or len(line_singers) != len(all_segments):
         if line_singers is not None:
-            print(f"[WARN] {len(line_singers)} tagged lyrics lines but {len(all_segments)} aligned lines; "
-                  "singer colours disabled")
+            log(f"[WARN] {len(line_singers)} tagged lyrics lines but {len(all_segments)} aligned lines; "
+                "singer colours disabled", console=True)
         line_singers = [(DEFAULT_SINGER,)] * len(all_segments)
     colors = colors or build_singer_colors(line_singers, "")
 
@@ -329,10 +422,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     fade_ms = int(FADE * 1000)
     prev_clear = 0.0
-    for page in pages:
+    for p, page in enumerate(pages):
         show = max(prev_clear, page[0].start - 3 * DOT_STEP - LEAD_IN)
+        # Shorten the last line's hold before a short pause so the next countdown keeps its full pace
+        next_start = pages[p + 1][0].start if p + 1 < len(pages) else float("inf")
+        hold = min(HOLD, max(0.0, next_start - page[-1].end - 2 * FADE - 3 * DOT_STEP))
         vanish = [
-            max(page[k + 1].start, seg.end) if k + 1 < len(page) else seg.end + HOLD
+            max(page[k + 1].start, seg.end) if k + 1 < len(page) else seg.end + hold
             for k, seg in enumerate(page)
         ]
         for k, seg in enumerate(page):
@@ -352,19 +448,23 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         prev_clear = vanish[-1] + FADE
 
     output_ass.write_text("".join(lines), encoding="utf-8")
-    print(f"[OK] Saved subtitles to: {output_ass}")
+    log(f"[OK] Saved subtitles to: {output_ass}")
 
 
 def main():
     parser = argparse.ArgumentParser(description="Generate karaoke .ass and burn into video.")
-    parser.add_argument("folder", type=Path, help="Folder containing video, LYRICS.txt, and optional instrumental")
+    parser.add_argument("folders", type=Path, nargs="+", metavar="folder",
+                        help="One or more song folders (video, lyrics, optional instrumental), processed in order")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="Show all details in the console (they are always written to make_karaoke_logs.log)")
     parser.add_argument("--lang", default="en", help="Language code for alignment (e.g., en, fr, es)")
     parser.add_argument("--model", default="base", help="Whisper model size (tiny, base, small, medium, large-v3)")
     parser.add_argument("--keep-temp", action="store_true", help="Keep temporary extracted audio files")
     parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto",
                         help="Device for Demucs and Whisper (auto = GPU if available)")
-    parser.add_argument("--pause", type=float, default=4.0,
-                        help="Silence (seconds) between lines that starts a new page with a dot countdown")
+    parser.add_argument("--pause", type=float, default=2.5,
+                        help="Gap (seconds) after a line from which the next line is not shown in advance "
+                             "but waits and starts with the dot countdown")
     parser.add_argument("--offset", type=float, default=None,
                         help="Seconds the instrumental lags behind the video (default: auto-detect); "
                              "negative if it starts early")
@@ -385,22 +485,57 @@ def main():
                         help="Override singer colours, e.g. 'A=FFA500,B=00BFFF' (RRGGBB)")
     args = parser.parse_args()
 
+    global VERBOSE
+    VERBOSE = args.verbose
+    warnings.showwarning = log_warning
+    log(f"===== {' '.join(sys.argv)}")
+
     if args.device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
     elif args.device == "cuda" and not torch.cuda.is_available():
-        sys.exit("Error: --device cuda requested but PyTorch cannot see a CUDA GPU")
+        log("Error: --device cuda requested but PyTorch cannot see a CUDA GPU", console=True)
+        sys.exit(1)
     else:
         device = args.device
-    print(f"[INFO] Device: {device}" + (f" ({torch.cuda.get_device_name(0)})" if device == "cuda" else ""))
+    log(f"[INFO] Device: {device}" + (f" ({torch.cuda.get_device_name(0)})" if device == "cuda" else ""))
 
-    # PowerShell turns a quoted path ending in '\' (e.g. '.\My Song\') into 'My Song"'
-    folder = Path(str(args.folder).strip().strip('"\'')).resolve()
-    if not folder.is_dir():
-        sys.exit(f"Error: Folder not found: {folder}")
+    failed = []
+    for n, raw in enumerate(args.folders, 1):
+        # PowerShell turns a quoted path ending in '\' (e.g. '.\My Song\') into 'My Song"'
+        folder = Path(str(raw).strip().strip('"\'')).resolve()
+        if len(args.folders) > 1:
+            log(f"\n=== [{n}/{len(args.folders)}] {folder.name}", console=True)
+        try:
+            if not folder.is_dir():
+                raise KaraokeError(f"Folder not found: {folder}")
+            process_folder(folder, args, device)
+        except Exception as e:
+            log(f"Error: {e}", console=True)
+            log(traceback.format_exc())
+            failed.append(folder.name)
+    if failed:
+        if len(args.folders) > 1:
+            log(f"\n{len(failed)}/{len(args.folders)} folder(s) failed: {', '.join(failed)} "
+                f"(details in {LOG_FILE.name})", console=True)
+        sys.exit(1)
+
+
+_whisper_models = {}
+
+
+def get_whisper_model(name: str, device: str):
+    if (name, device) not in _whisper_models:
+        _whisper_models[(name, device)] = stable_whisper.load_model(name, device=device)
+    return _whisper_models[(name, device)]
+
+
+def process_folder(folder: Path, args, device: str):
+    """Build the karaoke .ass and video for one song folder."""
     video, lyrics_file, instrumental = find_inputs(folder)
-    print(f"[INFO] Video: {video.name}")
-    print(f"[INFO] Lyrics: {lyrics_file.name}")
-    print(f"[INFO] Instrumental: {instrumental.name if instrumental else 'Not found (will use Demucs output)'}")
+    log(f"Video:        {video.name}", console=True)
+    log(f"Lyrics:       {lyrics_file.name}", console=True)
+    log(f"Instrumental: {instrumental.name if instrumental else 'none found (generated from the video)'}",
+        console=True)
 
     temp_dir = folder / "_temp_karaoke"
     temp_dir.mkdir(exist_ok=True)
@@ -408,21 +543,22 @@ def main():
 
     try:
         # 1. Extract original audio from video
+        video_duration = media_duration(video)
         run_cmd([
             "ffmpeg", "-y", "-i", str(video),
             "-vn", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2",
             str(extracted_audio)
-        ])
+        ], label="Extracting audio", duration=video_duration)
 
         # 2. Isolate vocals with Demucs; alignment must run on vocals only, not the full mix
-        print("[INFO] Running Demucs to isolate vocals for alignment...")
+        log("[INFO] Running Demucs to isolate vocals for alignment...")
         run_cmd([
             sys.executable, "-m", "demucs",
             "--two-stems=vocals",
             "-d", device,
             "-o", str(temp_dir),
             str(extracted_audio)
-        ])
+        ], label="Vocal separation")
         stem_dir = temp_dir / "htdemucs" / "full_audio"
         vocals_audio = stem_dir / "vocals.wav"
         no_vocals_audio = stem_dir / "no_vocals.wav"
@@ -431,10 +567,10 @@ def main():
         lead_audio, backing_audio = vocals_audio, None
         sep_model = None if args.sep_model.lower() == "none" else SEP_MODELS.get(args.sep_model.lower(), args.sep_model)
         if sep_model:
-            print(f"[INFO] Separating lead and backing vocals with {sep_model}...")
+            log(f"[INFO] Separating lead and backing vocals with {sep_model}...")
             lead_audio, backing_audio = separate_lead_backing(vocals_audio, temp_dir / "karaoke", sep_model, device)
         if args.backing and not backing_audio:
-            print("[WARN] --backing needs a karaoke model (--sep-model); ignoring it")
+            log("[WARN] --backing needs a karaoke model (--sep-model); ignoring it", console=True)
         align_audio = vocals_audio if args.align_on == "vocals" else lead_audio
 
         offset = 0.0
@@ -446,37 +582,38 @@ def main():
                 mix_audio(no_vocals_audio, backing_audio, instrumental)  # keep the choruses in the backing track
             else:
                 shutil.copy(no_vocals_audio, instrumental)
-            print(f"[OK] Generated instrumental: {instrumental.name}")
+            log(f"[OK] Generated instrumental: {instrumental.name}")
         elif args.offset is not None:
             offset = args.offset
-            print(f"[INFO] Using instrumental offset from --offset: {offset:+.3f}s")
+            log(f"[INFO] Using instrumental offset from --offset: {offset:+.3f}s")
         else:
             # The Demucs no_vocals stem is in sync with the video, so it is the reference for the instrumental
             offset, confidence = find_audio_offset(stem_dir / "no_vocals.wav", instrumental)
             if confidence < 8:
-                print(f"[WARN] Could not reliably sync the instrumental (best guess {offset:+.3f}s, "
-                      f"confidence {confidence:.1f}); using it unshifted. Use --offset to set it manually.")
+                log(f"[WARN] Could not reliably sync the instrumental (best guess {offset:+.3f}s, "
+                    f"confidence {confidence:.1f}); using it unshifted. Use --offset to set it manually.",
+                    console=True)
                 offset = 0.0
             else:
-                print(f"[INFO] Instrumental offset vs video: {offset:+.3f}s (confidence {confidence:.1f})")
+                log(f"[INFO] Instrumental offset vs video: {offset:+.3f}s (confidence {confidence:.1f})")
         if args.backing and backing_audio and not generated_instrumental:
             use_backing = True
-            print(f"[INFO] Mixing backing vocals over the instrumental at {args.backing_gain:+.1f} dB")
+            log(f"[INFO] Mixing backing vocals over the instrumental at {args.backing_gain:+.1f} dB")
 
         # 3. Force-align LYRICS.txt to the lead vocal with stable-ts, one subtitle line per lyrics line
-        print(f"[INFO] Aligning lyrics using Whisper ({args.model}, lang={args.lang}, on {args.align_on})...")
+        log(f"[INFO] Aligning lyrics using Whisper ({args.model}, lang={args.lang}, on {args.align_on})...")
         lyrics_text, line_singers = parse_lyrics(lyrics_file.read_text(encoding="utf-8"))
         singer_colors = build_singer_colors(line_singers, args.singer_colors)
         if len(set(line_singers)) > 1:
-            print("[INFO] Singers: " + ", ".join(f"{s} (#{'%02X%02X%02X' % c})" for s, c in singer_colors.items()))
-        model = stable_whisper.load_model(args.model, device=device)
+            log("[INFO] Singers: " + ", ".join(f"{s} (#{'%02X%02X%02X' % c})" for s, c in singer_colors.items()))
+        model = get_whisper_model(args.model, device)
         result = model.align(str(align_audio), lyrics_text, language=args.lang, original_split=True)
         if args.align_on == "auto" and align_audio != vocals_audio:
             # Karaoke models sometimes file a stacked chorus under "backing", leaving the lead stem empty there
             bad = collapsed_segments(result.segments)
             if bad:
-                print(f"[INFO] {len(bad)}/{len(result.segments)} lines aligned poorly on the lead vocal; "
-                      "retrying those on all vocals...")
+                log(f"[INFO] {len(bad)}/{len(result.segments)} lines aligned poorly on the lead vocal; "
+                    "retrying those on all vocals...")
                 alt = model.align(str(vocals_audio), lyrics_text, language=args.lang, original_split=True)
                 if len(alt.segments) == len(result.segments):
                     alt_bad = set(collapsed_segments(alt.segments))
@@ -488,7 +625,7 @@ def main():
             bad = collapsed_segments(result.segments)
         for i in bad:
             words = " ".join(w.word.strip() for w in result.segments[i].words)
-            print(f"[WARN] Line could not be aligned reliably (check LYRICS.txt or the audio): {words}")
+            log(f"[WARN] Line could not be aligned reliably (check LYRICS.txt or the audio): {words}", console=True)
 
         # 4. Generate .ass file
         ass_file = folder / f"{video.stem}_karaoke.ass"
@@ -497,12 +634,12 @@ def main():
         # 5. Burn subtitles into a new copy of the video, replacing its audio with the instrumental
         output_video = folder / f"{video.stem}_karaoke.mp4"
         # Cut points on the video timeline: where the (shifted) instrumental is audible, plus a small margin
-        cut_start, cut_end = 0.0, media_duration(video)
+        cut_start, cut_end = 0.0, video_duration
         if not args.keep_silence:
             audible_start, audible_end = audible_range(instrumental)
             cut_start = max(cut_start, audible_start - offset - TRIM_MARGIN)
             cut_end = min(cut_end, audible_end - offset + TRIM_MARGIN)
-            print(f"[INFO] Trimming silence: keeping {cut_start:.2f}s to {cut_end:.2f}s of the video")
+            log(f"[INFO] Trimming silence: keeping {cut_start:.2f}s to {cut_end:.2f}s of the video")
 
         # Video is trimmed after the ass filter so subtitles keep the original video timing
         # (a safely named copy avoids FFmpeg filter escaping problems with ' , [ ] : in the video's file name)
@@ -526,7 +663,7 @@ def main():
                             f"[1:a]{instrumental_chain}[inst];[2:a]volume={args.backing_gain}dB[bk];"
                             "[inst][bk]amix=inputs=2:normalize=0:duration=first,alimiter=limit=0.97[aout]"]
             audio_map = "[aout]"
-        print(f"[INFO] Burning subtitles into {output_video.name}...")
+        log(f"[INFO] Burning subtitles into {output_video.name}...")
         encoders = [["-c:v", "libx264", "-crf", "18", "-preset", "fast"]]
         if device == "cuda":
             encoders.insert(0, ["-c:v", "h264_nvenc", "-rc", "vbr", "-cq", "19", "-preset", "p5"])
@@ -546,14 +683,15 @@ def main():
                     "-c:a", "aac", "-b:a", "192k",
                     "-t", f"{cut_end - cut_start:.3f}",
                     output_video.name
-                ], cwd=folder)
-                print(f"[DONE] Karaoke video created: {output_video}")
+                ], cwd=folder, label="Burning video", duration=cut_end - cut_start)
+                log(f"Done: {output_video}", console=True)
                 break
             except RuntimeError as e:
                 if i < len(encoders) - 1:
-                    print(f"[WARN] {encoder[1]} encoding failed ({e}), retrying with {encoders[i + 1][1]}...")
+                    log(f"[WARN] {encoder[1]} encoding failed ({e}), retrying with {encoders[i + 1][1]}...",
+                        console=True)
                 else:
-                    print(f"[WARN] Video burning failed ({e}), but your .ass file is ready at: {ass_file}")
+                    raise KaraokeError(f"Video burning failed ({e}), but your .ass file is ready at: {ass_file}")
     finally:
         if not args.keep_temp and temp_dir.exists():
             shutil.rmtree(temp_dir)
