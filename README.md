@@ -12,6 +12,7 @@
 - **Colour sweep:** each word fills from white to the singer's colour (orange by default) as it is sung.
 - **Automatic instrumental sync:** if your instrumental starts earlier or later than the video's audio, the offset is detected and corrected.
 - **Silence trimming:** silence before and after the song is cut from the final video (a 0.3 s margin is kept).
+- **Any video shape:** square or portrait videos get black bars to fill a 16:9 frame, so the lyrics are never stretched. Or drop the picture entirely with `--black-background` (black screen with the song title).
 - **GPU support:** Demucs, Whisper and the final video encode use an NVIDIA GPU when available.
 
 ## Requirements
@@ -109,6 +110,7 @@ By default the console only shows the files picked for each song, the progress b
 | `--align-on` | `auto` | `auto`: align on the lead vocal, then retry badly aligned lines (typically stacked choruses and backing lines) on all vocals. Or force `lead` or `vocals` |
 | `--backing` | off | Mix the extracted backing vocals over a supplied instrumental |
 | `--backing-gain` | `-6` | Level in dB of the backing vocals mixed in |
+| `--black-background` | off | Replace the video picture with a black 1920×1080 background showing the song title (the video file name) at the top |
 | `--singer-colors` | palette | Override singer colours, e.g. `A=FFA500,B=00BFFF` (RRGGBB) |
 
 ## Multiple singers

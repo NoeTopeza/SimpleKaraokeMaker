@@ -294,6 +294,41 @@ def load_mono(path: Path, sr: int = 8000) -> np.ndarray:
     return np.frombuffer(proc.stdout, dtype=np.float32).copy()
 
 
+def video_size(path: Path):
+    """Display width and height of the first video stream (sample aspect ratio applied)."""
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+         "stream=width,height,sample_aspect_ratio", "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True, check=True,
+    )
+    width, height, *sar = proc.stdout.strip().split(",")
+    num, _, den = (sar[0] if sar else "").partition(":")
+    ratio = int(num) / int(den) if num.isdigit() and den.isdigit() and int(num) and int(den) else 1.0
+    return round(int(width) * ratio), int(height)
+
+
+def widescreen_filter(width: int, height: int) -> str:
+    """FFmpeg filter padding a frame of the given display size to 16:9 with black bars ('' if already 16:9)."""
+    if abs(width / height - 16 / 9) < 0.01:
+        return ""
+    out_h = max(height, -(-width * 9 // 16))
+    out_h += out_h % 2
+    out_w = round(out_h * 16 / 9)
+    out_w += out_w % 2
+    return f"scale={width}:{height},setsar=1,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:black"
+
+
+def add_title(ass_file: Path, title: str, end: float):
+    """Add a title shown at the top of the screen for the whole song to an .ass file."""
+    text = ass_file.read_text(encoding="utf-8")
+    style = ("Style: Title,Arial,84,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,"
+             "-1,0,0,0,100,100,0,0,1,4,2,8,100,100,90,1\n")
+    title = title.replace("{", "(").replace("}", ")")
+    event = f"Dialogue: 1,0:00:00.00,{format_ass_time(end)},Title,,0,0,0,,{{\\q0\\fad(500,0)}}{title}\n"
+    text = text.replace("\n[Events]", f"{style}\n[Events]", 1) + event
+    ass_file.write_text(text, encoding="utf-8")
+
+
 def media_duration(path: Path) -> float:
     proc = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
@@ -582,6 +617,8 @@ def main():
                              "(only if that instrumental has no backing vocals)")
     parser.add_argument("--backing-gain", type=float, default=-6.0,
                         help="Level in dB of the backing vocals mixed over the instrumental")
+    parser.add_argument("--black-background", action="store_true",
+                        help="Replace the video picture with a black background showing the song title at the top")
     parser.add_argument("--singer-colors", default="",
                         help="Override singer colours, e.g. 'A=FFA500,B=00BFFF' (RRGGBB)")
     args = parser.parse_args()
@@ -737,6 +774,16 @@ def process_folder(folder: Path, args, device: str):
         # (a safely named copy avoids FFmpeg filter escaping problems with ' , [ ] : in the video's file name)
         shutil.copy(ass_file, temp_dir / "subs.ass")
         video_filter = f"ass={temp_dir.name}/subs.ass"
+        if args.black_background:
+            video_input = ["-f", "lavfi", "-i", "color=c=black:s=1920x1080:r=30"]
+            add_title(temp_dir / "subs.ass", re.sub(r"_karaoke$", "", video.stem, flags=re.I), video_duration)
+        else:
+            video_input = ["-i", video.name]
+            # Subtitles are laid out for a 16:9 frame; other shapes get black bars instead of stretched text
+            pad = widescreen_filter(*video_size(video))
+            if pad:
+                log("[INFO] Video is not 16:9; adding black bars ({}x{})".format(*pad.split("pad=")[1].split(":")[:2]))
+                video_filter = f"{pad},{video_filter}"
         if cut_start > 0:
             video_filter += f",trim=start={cut_start:.3f},setpts=PTS-STARTPTS"
         audio_start = offset + cut_start
@@ -764,7 +811,7 @@ def process_folder(folder: Path, args, device: str):
                 # Running with cwd=folder avoids Windows path-escaping issues in FFmpeg's ass filter
                 run_cmd([
                     "ffmpeg", "-y",
-                    "-i", video.name,
+                    *video_input,
                     *instrumental_input,
                     *backing_input,
                     "-map", "0:v:0",
