@@ -43,6 +43,9 @@ DEFAULT_SINGER = "A"
 
 LOG_FILE = Path(__file__).resolve().parent / "make_karaoke_logs.log"
 BAR_RE = re.compile(r"\d+%\|")
+BAR_PARTS_RE = re.compile(r"(\d+)%\|[^|]*\|\s*(.*)")
+BAR_WIDTH = 30
+BAR_FILL = "\u2588"
 LABEL_WIDTH = 20
 BAR_COLS = 70
 VERBOSE = False
@@ -68,6 +71,24 @@ def log_warning(message, category, filename, lineno, file=None, line=None):
     log(f"[PYWARN] {category.__name__}: {message}")
 
 
+def console_width() -> int:
+    return shutil.get_terminal_size((100, 24)).columns - 1
+
+
+def render_bar(label: str, text: str) -> str:
+    """Redraw a child process's tqdm line as a bar that fits on one console row.
+
+    The line must never wrap, or each carriage-return update stacks a new copy on screen.
+    """
+    match = BAR_PARTS_RE.search(text)
+    pct, stats = int(match[1]), re.sub(r"(\d+\.\d{2})\d+", r"\1", match[2])
+    fill = BAR_FILL if (sys.stdout.encoding or "").lower().startswith("utf") else "#"
+    done = round(BAR_WIDTH * pct / 100)
+    line = f"{label:<{LABEL_WIDTH}}: {pct:3d}%|{fill * done}{' ' * (BAR_WIDTH - done)}| {stats}"
+    width = console_width()
+    return line[:width].ljust(width)
+
+
 def run_cmd(cmd, cwd=None, env=None, label=None, duration=None):
     """Run a command and raise an error if it fails.
 
@@ -79,10 +100,9 @@ def run_cmd(cmd, cwd=None, env=None, label=None, duration=None):
         cmd = [cmd[0], "-progress", "pipe:1", "-nostats", *cmd[1:]]
     log(f"[CMD] {' '.join(map(str, cmd))}")
     env = dict(env or os.environ, TQDM_NCOLS=str(BAR_COLS))
-    prefix = f"{label:<{LABEL_WIDTH}}: " if label else ""
     bar = None
     if duration:
-        bar = tqdm(total=round(float(duration), 1), unit="s", ncols=LABEL_WIDTH + BAR_COLS, desc=f"{label:<{LABEL_WIDTH}}",
+        bar = tqdm(total=round(float(duration), 1), unit="s", ncols=min(LABEL_WIDTH + BAR_COLS, console_width()), desc=f"{label:<{LABEL_WIDTH}}",
                    bar_format="{desc}: {percentage:3.0f}%|{bar}| {n:.0f}/{total:.0f}s [{elapsed}<{remaining}]")
 
     proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -105,10 +125,9 @@ def run_cmd(cmd, cwd=None, env=None, label=None, duration=None):
                 if duration and re.match(r"^[\w.]+=", text):
                     continue  # other FFmpeg -progress keys
                 if BAR_RE.search(text):
-                    text = re.sub(r"(\d+\.\d{2})\d+", r"\1", text)
                     last_bar = text
                     if VERBOSE or label:
-                        sys.stdout.write(f"\r{prefix if not VERBOSE else ''}{text}")
+                        sys.stdout.write("\r" + render_bar(label or "", text))
                         sys.stdout.flush()
                         bar_open = True
                     continue
@@ -174,22 +193,27 @@ TAG_RE = re.compile(r"^\s*\[\s*([^\]\[+]+?(?:\s*\+\s*[^\]\[+]+?)*)\s*\]\s*(.*)$"
 
 
 def parse_lyrics(text: str):
-    """Split LYRICS.txt into plain lyrics and one singer tuple per non-empty line.
+    """Split LYRICS.txt into its non-empty lines, each with its text, singers and overlap flag.
 
     A line may start with a tag such as [A], [B] or [A+B]. Untagged lines keep the previous
-    line's singers (default A).
+    line's singers (default A). A leading `&` (before or after the tag) marks a line sung at
+    the same time as the line before it.
     """
-    clean, singers = [], []
+    lines = []
     current = (DEFAULT_SINGER,)
     for raw in text.splitlines():
+        overlap = False
+        if raw.lstrip().startswith("&"):
+            overlap, raw = True, raw.lstrip()[1:]
         m = TAG_RE.match(raw)
         if m:
             current = tuple(sorted({s.strip() for s in m.group(1).split("+") if s.strip()}))
             raw = m.group(2)
+        if raw.lstrip().startswith("&"):
+            overlap, raw = True, raw.lstrip()[1:]
         if raw.strip():
-            singers.append(current)
-        clean.append(raw)
-    return "\n".join(clean).strip(), singers
+            lines.append(SimpleNamespace(text=raw.strip(), singers=current, overlap=overlap and bool(lines)))
+    return lines
 
 
 def parse_color(value: str):
@@ -267,7 +291,7 @@ def load_mono(path: Path, sr: int = 8000) -> np.ndarray:
         ["ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"],
         capture_output=True, check=True,
     )
-    return np.frombuffer(proc.stdout, dtype=np.float32)
+    return np.frombuffer(proc.stdout, dtype=np.float32).copy()
 
 
 def media_duration(path: Path) -> float:
@@ -355,10 +379,85 @@ def karaoke_text(seg, line_start: float, countdown: bool) -> str:
     return "".join(parts).rstrip()
 
 
-def collapsed_segments(segments, min_mean_word=0.06):
-    """Indexes of segments whose words got squeezed into (almost) no time, i.e. failed alignments."""
-    return [i for i, s in enumerate(segments)
-            if s.words and np.mean([w.end - w.start for w in s.words]) < min_mean_word]
+def collapsed_segments(segments, min_mean_word=0.06, crushed_word=0.03):
+    """Indexes of segments whose words got squeezed into (almost) no time, i.e. failed alignments.
+
+    A line counts as failed when its words average under `min_mean_word` seconds, or when at
+    least half of them (lines of 3+ words) last `crushed_word` seconds or less: a couple of
+    normal words can otherwise hide a line that is mostly crushed.
+    """
+    bad = []
+    for i, s in enumerate(segments):
+        if not s.words:
+            continue
+        durations = np.array([w.end - w.start for w in s.words])
+        if durations.mean() < min_mean_word or (
+                len(durations) >= 3 and (durations <= crushed_word).mean() >= 0.5):
+            bad.append(i)
+    return bad
+
+
+def align_lines(model, texts, audio, lang: str, retry_audio=None):
+    """Align lyrics lines (one segment each) on `audio`, a path or a 16 kHz signal.
+
+    Lines that come out squeezed are aligned again on `retry_audio` and replaced when the retry
+    does better.
+    """
+    text = "\n".join(texts)
+    segments = list(model.align(audio, text, language=lang, original_split=True).segments)
+    bad = collapsed_segments(segments)
+    if bad and retry_audio is not None:
+        log(f"[INFO] {len(bad)}/{len(segments)} lines aligned poorly; retrying those on all vocals...")
+        alt = list(model.align(retry_audio, text, language=lang, original_split=True).segments)
+        if len(alt) == len(segments):
+            alt_bad = set(collapsed_segments(alt))
+            segments = [alt[i] if i in bad and i not in alt_bad else s for i, s in enumerate(segments)]
+    return segments
+
+
+def align_lyrics(model, lines, lang: str, main_audio: Path, retry_audio, overlap_audio: Path):
+    """Align parsed lyrics lines and return (segment, singers) pairs sorted by start time.
+
+    Regular lines are aligned in one pass on `main_audio`. Lines marked as overlapping are
+    aligned separately on `overlap_audio` (the backing vocals), within the stretch of audio
+    around the line they overlap, so two lines can be sung at the same time.
+    """
+    main = [line for line in lines if not line.overlap]
+    segments = align_lines(model, [line.text for line in main], str(main_audio), lang,
+                           str(retry_audio) if retry_audio else None)
+    if len(segments) != len(main):
+        log(f"[WARN] {len(main)} lyrics lines but {len(segments)} aligned lines; singer colours disabled",
+            console=True)
+        pairs = [(s, (DEFAULT_SINGER,)) for s in segments]
+    else:
+        pairs = list(zip(segments, (line.singers for line in main)))
+
+    groups = {}  # index of the overlapped main line -> overlapping lines
+    anchor = -1
+    for line in lines:
+        if line.overlap:
+            groups.setdefault(anchor, []).append(line)
+        else:
+            anchor += 1
+    if groups and len(segments) == len(main):
+        log(f"[INFO] Aligning {sum(map(len, groups.values()))} overlapping lines on {overlap_audio.name}...")
+        rate = 16000
+        wave = load_mono(overlap_audio, rate)
+        retry_wave = load_mono(retry_audio, rate) if retry_audio and retry_audio != overlap_audio else None
+        for a, group in groups.items():
+            nxt = segments[a + 1] if a + 1 < len(segments) else None
+            t0 = max(0.0, segments[a].start - 1.0)
+            t1 = max(segments[a].end + 5.0, nxt.end if nxt else 0.0) + 1.0
+            clip = slice(int(t0 * rate), int(t1 * rate))
+            found = align_lines(model, [line.text for line in group], wave[clip], lang,
+                                retry_wave[clip] if retry_wave is not None else None)
+            for seg in found:
+                seg.offset_time(t0)
+            if len(found) != len(group):
+                log(f"[WARN] Overlapping lines after '{main[a].text}' could not be matched one to one",
+                    console=True)
+            pairs += zip(found, (line.singers for line in group))
+    return sorted(pairs, key=lambda p: p[0].start)
 
 
 def style_name(group) -> str:
@@ -415,10 +514,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     singers_of = {id(s): g for s, g in zip(all_segments, line_singers)}
     segs = [s for s in all_segments if s.words]
     pages = []
-    for i, seg in enumerate(segs):
-        if i == 0 or seg.start - segs[i - 1].end >= pause:
+    sung_until = None  # overlapping lines can end after the line that follows them
+    for seg in segs:
+        if sung_until is None or seg.start - sung_until >= pause:
             pages.append([])
         pages[-1].append(seg)
+        sung_until = max(sung_until or 0.0, seg.end)
 
     fade_ms = int(FADE * 1000)
     prev_clear = 0.0
@@ -426,7 +527,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         show = max(prev_clear, page[0].start - 3 * DOT_STEP - LEAD_IN)
         # Shorten the last line's hold before a short pause so the next countdown keeps its full pace
         next_start = pages[p + 1][0].start if p + 1 < len(pages) else float("inf")
-        hold = min(HOLD, max(0.0, next_start - page[-1].end - 2 * FADE - 3 * DOT_STEP))
+        hold = min(HOLD, max(0.0, next_start - max(s.end for s in page) - 2 * FADE - 3 * DOT_STEP))
         vanish = [
             max(page[k + 1].start, seg.end) if k + 1 < len(page) else seg.end + hold
             for k, seg in enumerate(page)
@@ -445,7 +546,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 f"Dialogue: 0,{format_ass_time(appear)},{format_ass_time(vanish[k] + FADE)},"
                 f"{style_name(singers_of[id(seg)])},,0,0,0,,{tags}{text}\n"
             )
-        prev_clear = vanish[-1] + FADE
+        prev_clear = max(vanish) + FADE
 
     output_ass.write_text("".join(lines), encoding="utf-8")
     log(f"[OK] Saved subtitles to: {output_ass}")
@@ -602,34 +703,25 @@ def process_folder(folder: Path, args, device: str):
 
         # 3. Force-align LYRICS.txt to the lead vocal with stable-ts, one subtitle line per lyrics line
         log(f"[INFO] Aligning lyrics using Whisper ({args.model}, lang={args.lang}, on {args.align_on})...")
-        lyrics_text, line_singers = parse_lyrics(lyrics_file.read_text(encoding="utf-8"))
+        lyrics_lines = parse_lyrics(lyrics_file.read_text(encoding="utf-8"))
+        line_singers = [line.singers for line in lyrics_lines]
         singer_colors = build_singer_colors(line_singers, args.singer_colors)
         if len(set(line_singers)) > 1:
             log("[INFO] Singers: " + ", ".join(f"{s} (#{'%02X%02X%02X' % c})" for s, c in singer_colors.items()))
         model = get_whisper_model(args.model, device)
-        result = model.align(str(align_audio), lyrics_text, language=args.lang, original_split=True)
-        if args.align_on == "auto" and align_audio != vocals_audio:
-            # Karaoke models sometimes file a stacked chorus under "backing", leaving the lead stem empty there
-            bad = collapsed_segments(result.segments)
-            if bad:
-                log(f"[INFO] {len(bad)}/{len(result.segments)} lines aligned poorly on the lead vocal; "
-                    "retrying those on all vocals...")
-                alt = model.align(str(vocals_audio), lyrics_text, language=args.lang, original_split=True)
-                if len(alt.segments) == len(result.segments):
-                    alt_bad = set(collapsed_segments(alt.segments))
-                    merged = [alt.segments[i] if i in bad and i not in alt_bad else s
-                              for i, s in enumerate(result.segments)]
-                    result = SimpleNamespace(segments=merged)
-                    bad = collapsed_segments(merged)
-        else:
-            bad = collapsed_segments(result.segments)
-        for i in bad:
-            words = " ".join(w.word.strip() for w in result.segments[i].words)
+        # Karaoke models sometimes file a stacked chorus under "backing", leaving the lead stem empty there
+        retry_audio = vocals_audio if args.align_on == "auto" and align_audio != vocals_audio else None
+        pairs = align_lyrics(model, lyrics_lines, args.lang, align_audio, retry_audio,
+                             backing_audio or vocals_audio)
+        segments = [seg for seg, _ in pairs]
+        for i in collapsed_segments(segments):
+            words = " ".join(w.word.strip() for w in segments[i].words)
             log(f"[WARN] Line could not be aligned reliably (check LYRICS.txt or the audio): {words}", console=True)
 
         # 4. Generate .ass file
         ass_file = folder / f"{video.stem}_karaoke.ass"
-        generate_ass(result, ass_file, args.pause, line_singers, singer_colors)
+        generate_ass(SimpleNamespace(segments=segments), ass_file, args.pause,
+                     [singers for _, singers in pairs], singer_colors)
 
         # 5. Burn subtitles into a new copy of the video, replacing its audio with the instrumental
         output_video = folder / f"{video.stem}_karaoke.mp4"

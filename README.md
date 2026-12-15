@@ -122,6 +122,21 @@ A hungry demigod that will not be denied
 [A+B] On a wing of innocence, fly me outta here
 ```
 
+### Singers overlapping
+
+When a line is sung at the same time as the line before it (an echo or a counter-melody over the main line), start it with `&`, before or after the tag:
+
+```text
+[A] I hope you've had fun, we're just about done.
+[B]& (I know we've had fun: you're just about done.)
+```
+
+The `&` lines are aligned separately on the backing vocals extracted by the karaoke model, within the stretch of song around the line they overlap, and the two lines light up on screen at the same time. Lines that alternate (one singer answers after the other has finished) need no `&`.
+
+This works when the overlapping voice is mixed as a backing voice, which is the usual case and what the karaoke models separate. Use `--model medium` for such songs: the default `base` model often misplaces words when two voices sing together. Keep each lyrics line on one line of the file; a sentence split over two lines becomes two subtitle lines.
+
+### Colours
+
 - Sung text sweeps from white to the singer's colour. Default palette: `A` orange, `B` blue, `C` pink, `D` green, `E` yellow, `F` red.
 - A duet line (`[A+B]`) uses the average of its singers' colours.
 - Tags are removed before alignment. Singers are per line, not per word.
